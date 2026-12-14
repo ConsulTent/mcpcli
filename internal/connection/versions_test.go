@@ -7,15 +7,15 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// sdkVersionsV1_8_0 is what mcp.SupportedProtocolVersions() returns for the
-// pinned go-sdk v1.8.0 (newest first). The test below fails if the SDK ever
+// sdkVersionsGolden is what mcp.SupportedProtocolVersions() returns for the
+// pinned go-sdk (newest first). The test below fails if the SDK ever
 // changes the list, prompting a revisit of KnownVersions.
-var sdkVersionsV1_8_0 = []string{"2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}
+var sdkVersionsGolden = []string{"2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}
 
 func TestSDKVersionsMatchPinnedSDK(t *testing.T) {
 	got := mcp.SupportedProtocolVersions()
-	if !slices.Equal(got, sdkVersionsV1_8_0) {
-		t.Fatalf("SupportedProtocolVersions() = %v, want %v (go-sdk v1.8.0); revisit KnownVersions and the draft rule", got, sdkVersionsV1_8_0)
+	if !slices.Equal(got, sdkVersionsGolden) {
+		t.Fatalf("SupportedProtocolVersions() = %v, want %v; revisit KnownVersions and the draft rule", got, sdkVersionsGolden)
 	}
 }
 
