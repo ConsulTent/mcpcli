@@ -97,8 +97,9 @@ A tour of `mcp` against public MCP servers — no setup, no credentials:
 ### Svelte documentation — `https://mcp.svelte.dev/mcp`
 
 Connect and verify: `info` reports the negotiated protocol version (2026-07-28
-via SEP-2575 discovery here), and `ping` falls back to `tools/list` because the
-2026-07-28 protocol removes the ping method:
+via SEP-2575 discovery here), and `ping` verifies via `tools/list` — the
+2026-07-28 protocol removes the ping method, so raw ping is never attempted
+on such sessions:
 
 ![mcp info and ping against the Svelte MCP server](docs/screenshots/example-svelte-connect.png)
 
@@ -165,7 +166,7 @@ one JSON document of its result on stdout.
 | Command | What it does |
 |---|---|
 | `info` | Server name, version, negotiated protocol version, instructions, capabilities (from the initialize result; no extra request) |
-| `ping` | One timed round trip; prints e.g. `✅ pong in 12ms` |
+| `ping` | One timed round trip; on a 2026-07-28 session a declared-capability list call instead (`alive via tools/list`); prints e.g. `✅ pong in 12ms` |
 | `compat` | Probe every protocol version mcp can speak against the server |
 | `tools list` | List the server's tools |
 | `tools call NAME` | Call a tool with `--arg`/`--arg-file`/`--in-file` arguments (`--outfile` saves image/audio content to files) |
@@ -256,7 +257,7 @@ arguments are string-typed, so `count=3` stays the string `"3"`.
 
 ### auth
 
-- `auth login --url https://example.com/mcp` performs a throwaway connect+ping through the
+- `auth login --url https://example.com/mcp` performs a throwaway connect+verification through the
   normal connection path; the server's 401 drives the OAuth flow and the resulting token is
   cached. It requires `--url` (not `--command`) and honors `--auth-flow` and `--timeout`;
   an explicit non-oauth `--auth` is rejected. With a cached token, a rerun is silent and
@@ -932,13 +933,14 @@ expired, or was swept), while `tus delete` of an absent upload (404/410) is a fa
 - Prompt arguments are strings per the MCP spec: `--arg` values are never JSON-decoded,
   and the REPL's `get` accepts only scalar (string/number/boolean) values.
 - stdio servers cannot authenticate (`--auth` is rejected with `--command`).
-- Some discovery-native servers (e.g. `mcp.svelte.dev`) do not implement the
-  `ping` method on 2026-07-28 sessions: `mcp ping` then verifies liveness
-  with the best declared-capability list request instead (`tools/list` →
-  `resources/list` → `prompts/list`) and names the method it used
-  (`alive via tools/list`, `"via"` in JSON). A server declaring neither ping
-  nor any listable capability fails with a matching error; `auth login`
-  verifies by the connect itself in that case.
+- On a 2026-07-28 session raw ping is never attempted — the protocol removes
+  the `ping` method and go-sdk v1.9.0+ refuses it client-side (go-sdk#1378):
+  `mcp ping` verifies liveness with the best declared-capability list request
+  instead (`tools/list` → `resources/list` → `prompts/list`) and names the
+  method it used (`alive via tools/list`, `"via"` in JSON). A session
+  declaring no listable capability fails with a matching error; a legacy
+  server that removed ping is detected by its JSON-RPC `-32601` code;
+  `auth login` verifies by the connect itself when nothing listable exists.
 - `compat` authenticates with the standard `--auth` flags; unauthenticated only under
   `--auth none`. Over stateful streamable HTTP, its negotiated ("native") version may lag
   the server's newest supported version due to the SDK's SEP-2575 discovery filtering

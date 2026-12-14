@@ -10,7 +10,7 @@ import (
 )
 
 // KnownVersions lists the MCP protocol version dates this CLI can name,
-// oldest first. It mirrors the versions spoken by go-sdk v1.8.0
+// oldest first. It mirrors the versions spoken by the linked go-sdk
 // (mcp.SupportedProtocolVersions()).
 var KnownVersions = [...]string{"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"}
 

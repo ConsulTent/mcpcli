@@ -107,9 +107,12 @@ mcp --url https://mcp.svelte.dev/mcp --json ping    # {"ok":true,"latency_ms":23
 mcp --url https://mcp.svelte.dev/mcp --json info    # name, version, protocolVersion, capabilities
 ```
 
-`ping` verifies liveness with the best available method: plain ping, or — on
-2026-07-28 servers that removed it — the first declared capability list call,
-named in the JSON `"via"` field.
+`ping` verifies liveness with the best available method: plain ping on
+sessions negotiated before 2026-07-28; on a 2026-07-28 session raw ping is
+never attempted (the protocol removed it, and go-sdk v1.9.0+ refuses it
+client-side — go-sdk#1378), so the first declared capability list call
+verifies instead. The method used is named in the JSON `"via"` field; a
+legacy server that removed ping is detected by its JSON-RPC `-32601` code.
 
 Discover tools, then call one (arguments JSON-decode when they parse:
 `count=3` is the number 3, `x={"a":1}` an object; repeated keys: last wins;

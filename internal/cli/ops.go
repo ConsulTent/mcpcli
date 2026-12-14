@@ -12,6 +12,7 @@ import (
 
 	"github.com/ConsulTent/mcpcli/internal/format"
 	"github.com/ConsulTent/mcpcli/internal/ui"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -365,39 +366,19 @@ type pingResult struct {
 	Via       string `json:"via,omitempty"`
 }
 
-// pingSession performs one meta-aware Ping round trip: on a 2026-07-28
-// (discovery-negotiated) session it sets the SEP-2575 _meta.protocolVersion
-// explicitly, because the SDK's Ping never injects it and servers validating
-// header/meta consistency reject a meta-less request with -32020.
-func pingSession(ctx context.Context, s *mcp.ClientSession) (time.Duration, error) {
-	negotiated := ""
-	if init := s.InitializeResult(); init != nil {
-		negotiated = init.ProtocolVersion
-	}
-	params := &mcp.PingParams{}
-	if negotiated >= "2026-07-28" {
-		params.SetMeta(map[string]any{mcp.MetaKeyProtocolVersion: negotiated})
-	}
-	start := time.Now()
-	err := s.Ping(ctx, params)
-	return time.Since(start), err
-}
-
 // errNoVerification is returned by verifySession when the server implements
 // neither ping nor any listable capability, so no in-session verification is
 // possible. Callers decide what that means (auth login verifies by connect).
 var errNoVerification = errors.New("server implements neither ping nor any listable capability")
 
 // isMethodNotFound reports whether a session-call error means the server has
-// no handler for the method (as opposed to rejecting its contents). Matches
-// the wire shape observed against discovery-native servers that omit ping:
-// `calling "ping": ... not found`.
+// no handler for the method: the JSON-RPC -32601 code, which the spec
+// mandates for unknown methods and the SDK surfaces as *jsonrpc.Error.
+// Code-based, never error-text sniffing — an SDK may reword messages, never
+// the code.
 func isMethodNotFound(err error) bool {
-	if err == nil {
-		return false
-	}
-	s := strings.ToLower(err.Error())
-	return strings.Contains(s, `calling "ping"`) && strings.Contains(s, "not found")
+	var rpcErr *jsonrpc.Error
+	return errors.As(err, &rpcErr) && rpcErr.Code == jsonrpc.CodeMethodNotFound
 }
 
 // fallbackMethod picks the verification alternative for a server without
@@ -418,14 +399,60 @@ func fallbackMethod(caps *mcp.ServerCapabilities) string {
 	}
 }
 
-// verifySession verifies a live session with the best available method: the
-// meta-aware ping first; when the server does not implement ping, the first
-// declared-capability list request instead. via names what verified ("ping"
-// or the fallback method) so callers can report it honestly.
+// callFallbackMethod runs the one declared-capability list request named by
+// fallbackMethod. The error is wrapped with the method so an operator sees
+// which list call failed.
+func callFallbackMethod(ctx context.Context, s *mcp.ClientSession, method string) error {
+	switch method {
+	case "tools/list":
+		if _, err := s.ListTools(ctx, nil); err != nil {
+			return fmt.Errorf("tools/list: %w", err)
+		}
+	case "resources/list":
+		if _, err := s.ListResources(ctx, nil); err != nil {
+			return fmt.Errorf("resources/list: %w", err)
+		}
+	default: // "prompts/list"
+		if _, err := s.ListPrompts(ctx, nil); err != nil {
+			return fmt.Errorf("prompts/list: %w", err)
+		}
+	}
+	return nil
+}
+
+// verifySession verifies a live session with the best available method,
+// decided by data — the negotiated protocol version — never by error-text
+// sniffing. On a session negotiated at 2026-07-28 or later, raw ping is not
+// attempted at all: the protocol removed the method and go-sdk v1.9.0+
+// refuses it client-side (go-sdk#1378), so verification goes straight to the
+// first declared-capability list request. Older sessions plain-ping; a
+// legacy server without the ping method is detected by its JSON-RPC -32601
+// code. via names what verified ("ping" or the fallback method) so callers
+// can report it honestly.
 func verifySession(ctx context.Context, s *mcp.ClientSession) (via string, latency time.Duration, err error) {
-	latency, err = pingSession(ctx, s)
+	// The lexicographic date compare is sound: negotiated is SDK-validated on
+	// both the discovery and legacy paths (the compat.go twin documents the
+	// warrants). An empty version compares legacy-side — a pingable session.
+	negotiated := ""
+	if init := s.InitializeResult(); init != nil {
+		negotiated = init.ProtocolVersion
+	}
+	if negotiated >= "2026-07-28" {
+		method := fallbackMethod(s.InitializeResult().Capabilities)
+		if method == "" {
+			return "", 0, errNoVerification
+		}
+		start := time.Now()
+		if err := callFallbackMethod(ctx, s, method); err != nil {
+			return "", 0, err
+		}
+		return method, time.Since(start), nil
+	}
+
+	start := time.Now()
+	err = s.Ping(ctx, &mcp.PingParams{})
 	if err == nil {
-		return "ping", latency, nil
+		return "ping", time.Since(start), nil
 	}
 	if !isMethodNotFound(err) {
 		return "", 0, err
@@ -434,20 +461,9 @@ func verifySession(ctx context.Context, s *mcp.ClientSession) (via string, laten
 	if method == "" {
 		return "", 0, errNoVerification
 	}
-	start := time.Now()
-	switch method {
-	case "tools/list":
-		if _, err = s.ListTools(ctx, nil); err != nil {
-			return "", 0, fmt.Errorf("tools/list: %w", err)
-		}
-	case "resources/list":
-		if _, err = s.ListResources(ctx, nil); err != nil {
-			return "", 0, fmt.Errorf("resources/list: %w", err)
-		}
-	default: // "prompts/list"
-		if _, err = s.ListPrompts(ctx, nil); err != nil {
-			return "", 0, fmt.Errorf("prompts/list: %w", err)
-		}
+	start = time.Now()
+	if err := callFallbackMethod(ctx, s, method); err != nil {
+		return "", 0, err
 	}
 	return method, time.Since(start), nil
 }
@@ -481,10 +497,11 @@ func renderPing(out io.Writer, via string, latency time.Duration) {
 	fmt.Fprintf(out, "%s alive via %s in %dms\n", ui.IconSuccess, via, ms)
 }
 
-// opPing mirrors "ping": one timed round trip, or the capability fallback
-// when the server does not implement ping. The result line is command output
-// and goes to stdout (not through ui.Success) so JSON stays a single document
-// and Plain stays byte-ASCII.
+// opPing mirrors "ping": one timed round trip — or, on a 2026-07-28 session,
+// the capability fallback (raw ping is never attempted there; see
+// verifySession). The result line is command output and goes to stdout (not
+// through ui.Success) so JSON stays a single document and Plain stays
+// byte-ASCII.
 func opPing(ctx context.Context, s *mcp.ClientSession, out io.Writer) error {
 	via, latency, err := verifySession(ctx, s)
 	if err != nil {

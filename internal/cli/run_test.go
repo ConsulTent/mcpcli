@@ -2,15 +2,18 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/ConsulTent/mcpcli/internal/bws"
 	"github.com/ConsulTent/mcpcli/internal/ui"
+	"github.com/kballard/go-shellquote"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -123,10 +126,11 @@ func TestPingE2E(t *testing.T) {
 	}
 }
 
-// TestPingPinned2026E2E: a ping on a 2026-07-28 session must succeed — opPing
-// sets the SEP-2575 _meta.protocolVersion explicitly, because the SDK's Ping
-// never injects it and servers validating header/meta consistency reject a
-// meta-less request with -32020.
+// TestPingPinned2026E2E: an explicit --protocol 2026-07-28 pin over the
+// stateful streamable fake lands on the SDK's legacy fallback (the stateful
+// handler refuses discovery-native sessions, so the session negotiates
+// 2025-11-25) — this row pins the plain-Ping path with an explicit pin, not
+// the SEP-2575 meta injection an earlier comment claimed.
 func TestPingPinned2026E2E(t *testing.T) {
 	srv := newTestMCPServer(t)
 
@@ -136,6 +140,67 @@ func TestPingPinned2026E2E(t *testing.T) {
 	}
 	if !strings.Contains(stdout, "pong") {
 		t.Errorf("pinned 2026-07-28 ping stdout %q does not report pong", stdout)
+	}
+}
+
+// The discovery-native stdio helper: a server negotiated at 2026-07-28 (any
+// SDK server over stdio with ProtocolVersion auto) that declares a tool, so
+// verifySession's gated branch — which never attempts raw ping on such
+// sessions — resolves fallbackMethod to tools/list. In-process helper
+// pattern: the child only runs TestHelperProcessPing when the env key is set
+// (the secrets_test.go shape; test binaries are per-package, so the
+// connection package's helper is not importable here).
+const cliPingHelperKey = "GO_MCPCLI_PING_HELPER"
+
+// TestHelperProcessPing serves the discovery-native ping helper server.
+func TestHelperProcessPing(t *testing.T) {
+	if os.Getenv(cliPingHelperKey) != "1" {
+		return
+	}
+	srv := mcp.NewServer(&mcp.Implementation{Name: "ping-helper-server", Version: "0.9.0"}, nil)
+	srv.AddTool(&mcp.Tool{Name: "probe", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{&mcp.TextContent{Text: "alive"}},
+			}, nil
+		})
+	if err := srv.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
+// TestPingDiscoveryNativeE2E pins the gated branch end to end: on a session
+// negotiated at 2026-07-28, mcp ping verifies via the first declared
+// capability list call (tools/list) WITHOUT attempting raw ping — go-sdk
+// v1.9.0+ refuses it client-side (go-sdk#1378), so a wire attempt here would
+// surface as the transport's fail-fast error.
+func TestPingDiscoveryNativeE2E(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable(): %v", err)
+	}
+	t.Setenv(cliPingHelperKey, "1")
+
+	stdout, stderr, _, err := runRoot(t, "--json",
+		"--command", shellquote.Join(exe, "-test.run=TestHelperProcessPing"),
+		"ping")
+	if err != nil {
+		t.Fatalf("discovery-native ping: %v\nstderr: %s", err, stderr)
+	}
+	var pong struct {
+		OK        bool   `json:"ok"`
+		LatencyMS int64  `json:"latency_ms"`
+		Via       string `json:"via"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &pong); err != nil {
+		t.Fatalf("ping --json stdout %q is not JSON: %v", stdout, err)
+	}
+	if !pong.OK {
+		t.Errorf("ping --json ok = false, want true\nstdout: %s", stdout)
+	}
+	if pong.Via != "tools/list" {
+		t.Errorf("ping --json via = %q, want tools/list (raw ping is never attempted on a 2026-07-28 session)", pong.Via)
 	}
 }
 

@@ -230,10 +230,28 @@ func TestOpenStdio(t *testing.T) {
 	// this process's environment, turning it into a stdio MCP server.
 	t.Setenv(helperEnvKey, "1")
 
+	// Pin a ping-capable version: stdio discovery negotiates 2026-07-28,
+	// and go-sdk v1.9.0+ fails Ping fast client-side on such sessions
+	// (go-sdk#1378) instead of sending the request. The Ping round-trip pin
+	// belongs on a version that supports ping; the 2026-07-28 verification
+	// path is the capability ladder in cli's verifySession.
+	const pinned = "2025-11-25"
+	versions := mcp.SupportedProtocolVersions()
+	if !func() bool {
+		for _, v := range versions {
+			if v == pinned {
+				return true
+			}
+		}
+		return false
+	}() {
+		t.Skipf("SDK %v does not support %q; pin a version it accepts", versions, pinned)
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	session, err := Open(ctx, &Options{Command: shellquote.Join(exe, "-test.run=TestHelperProcess"), ProtocolVersion: "auto"})
+	session, err := Open(ctx, &Options{Command: shellquote.Join(exe, "-test.run=TestHelperProcess"), ProtocolVersion: pinned})
 	if err != nil {
 		t.Fatalf("Open() stdio error: %v", err)
 	}
@@ -246,6 +264,9 @@ func TestOpenStdio(t *testing.T) {
 	res := session.InitializeResult()
 	if res.ServerInfo.Name != "stdio-test-server" || res.ServerInfo.Version != "0.9.0" {
 		t.Fatalf("InitializeResult().ServerInfo = %s/%s, want stdio-test-server/0.9.0", res.ServerInfo.Name, res.ServerInfo.Version)
+	}
+	if res.ProtocolVersion != pinned {
+		t.Fatalf("InitializeResult().ProtocolVersion = %q, want pinned %q", res.ProtocolVersion, pinned)
 	}
 }
 
