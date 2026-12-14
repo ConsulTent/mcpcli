@@ -497,10 +497,11 @@ func renderPing(out io.Writer, via string, latency time.Duration) {
 	fmt.Fprintf(out, "%s alive via %s in %dms\n", ui.IconSuccess, via, ms)
 }
 
-// opPing mirrors "ping": one timed round trip, or the capability fallback
-// when the server does not implement ping. The result line is command output
-// and goes to stdout (not through ui.Success) so JSON stays a single document
-// and Plain stays byte-ASCII.
+// opPing mirrors "ping": one timed round trip — or, on a 2026-07-28 session,
+// the capability fallback (raw ping is never attempted there; see
+// verifySession). The result line is command output and goes to stdout (not
+// through ui.Success) so JSON stays a single document and Plain stays
+// byte-ASCII.
 func opPing(ctx context.Context, s *mcp.ClientSession, out io.Writer) error {
 	via, latency, err := verifySession(ctx, s)
 	if err != nil {

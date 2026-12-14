@@ -32,8 +32,8 @@ cached token without contacting the server.`,
 	return cmd
 }
 
-// newAuthLoginCommand builds "auth login": a throwaway connect + Ping through
-// the normal connection path, whose 401 drives the OAuth provider's
+// newAuthLoginCommand builds "auth login": a throwaway connect + verification
+// through the normal connection path, whose 401 drives the OAuth provider's
 // authorization-code flow and leaves a usable token in the cache.
 func newAuthLoginCommand(g *GlobalFlags) *cobra.Command {
 	return &cobra.Command{
@@ -93,10 +93,12 @@ func newAuthLoginCommand(g *GlobalFlags) *cobra.Command {
 			}
 			defer session.Close()
 
-			// The shared verification helper: meta-aware ping, falling back
-			// to the first declared-capability list call on servers without
-			// ping. A server with neither still logs in — the OAuth handshake
-			// itself is the verification, reported rather than failed.
+			// The shared verification helper: plain ping on pre-2026-07-28
+			// sessions, the first declared-capability list call on newer ones
+			// (raw ping is never attempted there), with the -32601 code
+			// catching legacy servers that removed ping. A server with
+			// neither still logs in — the OAuth handshake itself is the
+			// verification, reported rather than failed.
 			via, _, err := verifySession(ctx, session)
 			if err != nil {
 				if errors.Is(err, errNoVerification) {
