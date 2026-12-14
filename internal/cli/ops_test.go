@@ -2,8 +2,10 @@ package cli
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -35,9 +37,10 @@ func TestFallbackMethod(t *testing.T) {
 	}
 }
 
-// TestIsMethodNotFound: the detector matches the real wire error shape for a
-// missing ping method (as observed against mcp.svelte.dev) and nothing
-// broader.
+// TestIsMethodNotFound: the detector matches the JSON-RPC -32601 code
+// (spec-mandated for unknown methods) through %w wrapping chains, and
+// nothing broader — code-based, never error-text sniffing, so a future SDK
+// rewording its messages cannot re-break the fallback.
 func TestIsMethodNotFound(t *testing.T) {
 	tests := []struct {
 		name string
@@ -45,13 +48,26 @@ func TestIsMethodNotFound(t *testing.T) {
 		want bool
 	}{
 		{
-			name: "ping_method_missing",
-			err:  errors.New(`calling "ping": sending "ping": Method ping not found: rejected by transport: Not Found`),
+			name: "method_not_found_code",
+			err:  &jsonrpc.Error{Code: jsonrpc.CodeMethodNotFound},
+			want: true,
+		},
+		{
+			name: "wrapped_through_calling_frame",
+			err:  fmt.Errorf(`calling "ping": %w`, &jsonrpc.Error{Code: jsonrpc.CodeMethodNotFound, Message: "Method ping not found"}),
 			want: true,
 		},
 		{name: "nil", err: nil, want: false},
-		{name: "other_method_missing", err: errors.New(`calling "tools/list": Method tools/list not found`), want: false},
-		{name: "header_mismatch", err: errors.New("MCP error -32020: Header mismatch"), want: false},
+		{name: "other_code", err: &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams}, want: false},
+		{name: "other_code_wrapped", err: fmt.Errorf("sending %q: %w", "ping", &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest}), want: false},
+		{
+			// Text-only errors carry no code: a transport-level failure is not
+			// a method-not-found verdict.
+			name: "text_only_without_code",
+			err:  errors.New(`calling "ping": sending "ping": Method ping not found: rejected by transport: Not Found`),
+			want: false,
+		},
+		{name: "header_mismatch", err: &jsonrpc.Error{Code: -32020, Message: "Header mismatch"}, want: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
