@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ConsulTent/mcpcli/internal/auth"
+	"github.com/ConsulTent/mcpcli/internal/jev"
 	"github.com/ConsulTent/mcpcli/internal/ui"
 	"github.com/ConsulTent/mcpcli/internal/version"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -124,6 +125,14 @@ Copyright ConsulTent Pte. Ltd., all Rights Reserved.`,
 			// (auth login/logout and the rest reject it here, exit 1).
 			if g.Interactive && cmd != cmd.Root() {
 				return errors.New("--interactive takes no subcommand")
+			}
+			// The REPL holds one MCP session, so a typesafe-host --url —
+			// which routes jev one-shot commands to the direct API client —
+			// cannot serve it. Rejected here, pre-connect, with its own
+			// message (the -i/subcommand precedent above); other commands
+			// against a typesafe URL keep their natural MCP connect failure.
+			if g.Interactive && jev.IsTypesafeTarget(g.URL) {
+				return errors.New("the REPL speaks MCP; the typesafe API target is one-shot only (jev ask/screen/verify/gate/check)")
 			}
 			// --auth-flow is silently inert without --auth oauth, so an
 			// explicitly-set combination is rejected rather than ignored —

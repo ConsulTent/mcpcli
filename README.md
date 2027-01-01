@@ -720,6 +720,36 @@ auth-class errors skip) aborts the battery, marks the remaining probes
 `skipped (auth)`, warns on stderr, and exits 0: the CI posture, where an
 unpaid bill must not be a red build.
 
+A fourth target needs no MCP server at all:
+`mcp --url https://api.typesafe.ai/v1/systemone jev …` targets TypeSafe's
+own System One HTTP API directly (TypeSafe publishes no MCP server; the
+flavor is selected by the URL host — any `*.typesafe.ai` — not a tool
+inventory), and each of noul/choice/score maps onto one `POST /v1/systemone`:
+
+```
+mcp --url https://api.typesafe.ai/v1/systemone --client-secret "$TYPESAFE_API_KEY" \
+  jev ask "is the build green?" --context "$CI_LOG"
+mcp --url https://api.typesafe.ai/v1/systemone --client-secret "$TYPESAFE_API_KEY" \
+  jev ask "ship or hold?" --opt ship --opt hold --context "$DEPLOY_NOTES"
+mcp --url https://api.typesafe.ai/v1/systemone --client-secret bws://typesafe-key \
+  --json jev check --probe
+```
+
+The bearer key rides the resolved `--client-secret` (env
+`MCPCLI_CLIENT_SECRET`, `bws://` refs included), not the `--auth` mode:
+`--auth none` (the default) with a resolved secret authenticates, while an
+explicit `--auth bearer` with an empty resolved secret is rejected before
+any request. The request `state` is the content the question refers to, so
+`--context` is required on this flavor. The regional host
+`api.us.typesafe.ai` (US-locked, 1.1× rate) matches by the same suffix
+rule, and `TYPESAFE_BASE_URL` — the official SDKs' override — redirects
+where the client dials. The API defines no verify/screen/gate primitive
+(its fourth question type, `box`, is an image primitive the CLI does not
+speak), so verify and screen fail naming a noul composition, and gate
+fails naming that the API answers judgment questions only — and the
+battery is one probe: one POST with all three question types. The REPL
+speaks MCP only and rejects a typesafe `--url` up front.
+
 Ready-made code-quality workflows — pure-LLM PR review, Jev-only PR review,
 and a hybrid where Jev screens and the LLM only reviews what Jev flags —
 live in [examples/workflows/](examples/workflows/). The distilled usage
@@ -956,6 +986,8 @@ expired, or was swept), while `tus delete` of an absent upload (404/410) is a fa
   else still fails; `jev gate --input` on the command line is visible in
   process listings like any argument — use `--input -` (stdin) for sensitive
   tool arguments.
+- The native typesafe target (`--url` on a `*.typesafe.ai` host) is one-shot
+  only: the REPL speaks MCP and rejects a typesafe `--url` before connecting.
 - BWS secret references and `mcp bws` (see
   [Bitwarden Secrets Manager](#bitwarden-secrets-manager-mcp-bws)):
   - a misspelled scheme stays a literal value — `bwss://name` expands to

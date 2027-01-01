@@ -195,7 +195,8 @@ mcp --command "npx -y github-mcp-server" --env GITHUB_TOKEN=bws://github-pat --j
 
 ## Jev judgment servers
 
-Flavor-agnostic typed questions (jkudish, jev-use, legostin). `--json`
+Flavor-agnostic typed questions (jkudish, jev-use, legostin, plus the
+native typesafe target). `--json`
 prints ONE canonical document (`{flavor, tool, verdicts[], escalated?}`) for
 every flavor — parse that shape and never the per-server formats. `ask`
 infers the primitive from the flags (`--opt` choice, `--levels` score,
@@ -213,9 +214,16 @@ mcp --command "jev-use serve" --json jev gate write_file --input '{"path":"x.txt
 # gate checks one tool call; --input is inline JSON ("-" reads stdin), --state adds surrounding state
 mcp --command "npx -y @jkudish/jev-mcp" --json jev check   # flavor + support matrix
 mcp --command "npx -y @jkudish/jev-mcp" --env TYPESAFE_API_KEY=bws://jev --json jev check   # provider key from Bitwarden
+mcp --url https://api.typesafe.ai/v1/systemone --client-secret "$KEY" --json jev ask "is the build green?" --context "$CI_LOG"   # native target — no MCP server
 ```
 
 (answers are the live model's; they vary per call)
+
+The native typesafe target (`--url` on a `*.typesafe.ai` host) calls
+TypeSafe's own System One API directly — no MCP server, no inventory
+detection; the key rides `--client-secret` (`bws://` included,
+authenticating under the default `--auth none`) and `--context` is
+required (the request state is the content the question refers to).
 
 Self-test a Jev server — one minimal question per tool, per-probe timeouts;
 skip-on-auth keeps a dead provider key from failing CI:
@@ -308,7 +316,8 @@ under its own `--timeout` window. jev free text is the remaining tokens
 joined with single spaces (the REPL has no quoting); `--in-file` slots work
 exactly as one-shot, except `-` (stdin is the REPL's own input and is
 rejected). Choice/score ask flags and `jev check` stay with the one-shot
-commands.
+commands, and a typesafe-host `--url` is rejected outright — the REPL
+speaks MCP; the native target is one-shot only.
 
 ## Guarding secrets in CI
 

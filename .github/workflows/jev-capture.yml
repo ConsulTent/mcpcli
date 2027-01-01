@@ -78,3 +78,80 @@ jobs:
           name: jev-captures
           path: capture/
           if-no-files-found: error
+
+  # The native lane: the typesafe flavor's real System One target — mcp dials
+  # https://api.typesafe.ai/v1/systemone directly (no MCP server), built from
+  # this checkout by the same recipe the capture job uses. The capture job
+  # above rides the jkudish MCP wrapper; this one proves the native client
+  # itself: the battery (one POST, all three primitives) plus one ask per
+  # primitive. Same secret-gated skip-green posture as mcp-e2e.yml's jev
+  # lane: without the key the job skips green, and a REJECTED key is also
+  # skip-green-with-notice, never a red build — the battery runs with
+  # --probe-on-auth-error skip and reports auth_skipped>0, so a broken or
+  # unpaid key must not turn into CI noise (the capture job above is
+  # stricter on purpose: its captures become documentation, so a skip shape
+  # fails it). Everything else — battery tool errors, a failed ask — fails.
+  native-battery:
+    runs-on: ubuntu-latest
+    env:
+      TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
+      # The native path reads the key from MCPCLI_CLIENT_SECRET (the
+      # --client-secret env form): job env keeps the key out of argv, which
+      # the root command's own warning prefers.
+      MCPCLI_CLIENT_SECRET: ${{ secrets.TYPESAFE_API_KEY }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - name: Build mcp
+        env:
+          GOTOOLCHAIN: auto
+        run: go install ./cmd/mcp
+      # One script on purpose (the mcp-e2e jev-lane pattern): `exit 0` ends a
+      # step, not a job, so every skip path lives here, where exit 0
+      # genuinely means "this lane is done and green".
+      - name: Native battery and one ask per primitive
+        run: |
+          if [ -z "${TYPESAFE_API_KEY:-}" ]; then
+            echo "::notice::TYPESAFE_API_KEY is not set — skipping the native battery"
+            exit 0
+          fi
+          TS="https://api.typesafe.ai/v1/systemone"
+
+          mcp --url "$TS" --json --timeout 120s \
+            jev check --probe --probe-on-auth-error skip >jev-check.json
+          # The battery document is authoritative whatever happened: the
+          # five summary counts must always sum to the probe rows, and the
+          # native flavor carries exactly one probe (one POST, three
+          # questions — the adapter's Probes pin).
+          jq -e '((.summary.ok // 0) + (.summary.escalate // 0) + (.summary.skipped // 0)
+                  + (.summary.auth_skipped // 0) + (.summary.errors // 0)) == (.probes | length)' \
+            jev-check.json >/dev/null
+          jq -e '.probes | length == 1' jev-check.json >/dev/null
+          # A green run must say whether it RAN or skipped (stdout above was
+          # the JSON document; the notice carries the counts).
+          echo "::notice::native battery: $(jq -c '.summary' jev-check.json)"
+          if jq -e '.summary.auth_skipped > 0' jev-check.json >/dev/null; then
+            echo "::notice::TypeSafe key rejected (auth/billing) — battery skipped, job green"
+          elif ! jq -e '.summary.errors == 0' jev-check.json >/dev/null; then
+            echo "battery reported tool errors"; exit 1
+          else
+            # The key works: one ask per primitive, each with --context set
+            # (mandatory on the native target — the context IS the state the
+            # question refers to), each pinned to the primitive it asked.
+            mcp --url "$TS" --json --timeout 60s \
+              jev ask "is 2+2=4?" --context "battery arithmetic self-test" \
+              | jq -e '.flavor == "typesafe" and .tool == "systemone"
+                       and .verdicts[0].type == "noul"' >/dev/null
+            mcp --url "$TS" --json --timeout 60s \
+              jev ask "ship the release or hold?" --opt ship --opt hold \
+              --context "the release candidate passed its checks" \
+              | jq -e '.flavor == "typesafe" and .tool == "systemone"
+                       and .verdicts[0].type == "choice"' >/dev/null
+            mcp --url "$TS" --json --timeout 60s \
+              jev ask "how angry is this message?" --levels "calm,concerned,angry" \
+              --context "a message written in all caps" \
+              | jq -e '.flavor == "typesafe" and .tool == "systemone"
+                       and .verdicts[0].type == "score"' >/dev/null
+          fi
