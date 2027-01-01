@@ -350,6 +350,43 @@ func TestInteractiveFlagRequiresNoSubcommand(t *testing.T) {
 	}
 }
 
+// replTypesafeGuard is the root-hook guard message (plan D5): -i against a
+// typesafe-host --url is a pre-connect usage error.
+const replTypesafeGuard = "the REPL speaks MCP; the typesafe API target is one-shot only (jev ask/screen/verify/gate/check)"
+
+// TestInteractiveFlagRejectsTypesafeTarget pins the root-hook guard right
+// after the -i/subcommand rejection it follows: the REPL holds one MCP
+// session and cannot speak the native typesafe API, so -i plus a
+// typesafe-host --url dies in PersistentPreRunE with the exact guard
+// message — before any connection attempt (a connect to the real host would
+// surface as a transport error instead, so exact equality doubles as the
+// no-dial proof).
+func TestInteractiveFlagRejectsTypesafeTarget(t *testing.T) {
+	_, _, _, err := runRoot(t, "-i", "--url", typesafeTargetURL)
+	if err == nil || err.Error() != replTypesafeGuard {
+		t.Fatalf("-i against the typesafe target = %v, want exactly %q", err, replTypesafeGuard)
+	}
+
+	// An MCP URL under -i is NOT this guard: the run proceeds toward the
+	// MCP connect, which fails naturally against a dead loopback endpoint —
+	// the pin is the guard message's absence from the failure, not connect
+	// success.
+	_, stderr, _, err := runRoot(t, "-i", "--url", "https://127.0.0.1:1/mcp")
+	if strings.Contains(stderr, replTypesafeGuard) || (err != nil && strings.Contains(err.Error(), replTypesafeGuard)) {
+		t.Fatalf("-i against an MCP url hit the typesafe guard: err=%v stderr=%q", err, stderr)
+	}
+
+	// Without -i the guard is silent: a non-REPL run against the typesafe
+	// URL keeps its own fate (in the wild, a natural MCP connect failure).
+	// The --auth basic + --insecure rejection is the deterministic
+	// network-free failure vehicle: it fires AFTER the guard's position in
+	// the same hook, so its message surviving proves the guard never spoke.
+	_, _, _, err = runRoot(t, "--url", typesafeTargetURL, "--auth", "basic", "--insecure", "ping")
+	if err == nil || !strings.Contains(err.Error(), "--auth basic does not combine with --insecure") {
+		t.Fatalf("non-REPL typesafe run = %v, want the basic+insecure rejection (guard silent)", err)
+	}
+}
+
 // TestInteractiveE2E: the full -i wiring connects through runWithConnection
 // and runs the REPL against the session over the standard streams cobra sees.
 func TestInteractiveE2E(t *testing.T) {
