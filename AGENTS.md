@@ -217,7 +217,11 @@ mcp --command "npx -y @modelcontextprotocol/server-everything" --json tools list
 Jev judgment servers — flavor-agnostic typed questions; `--json` prints ONE
 canonical document (`{flavor, tool, verdicts[], escalated?}`) for every
 flavor, so parse that shape and never the per-server formats. `ask` infers
-the primitive from the flags (`--opt` choice, `--levels` score, else noul):
+the primitive from the flags (`--opt` choice, `--levels` score, else noul).
+A `--url` on a `*.typesafe.ai` host targets TypeSafe's own System One API
+natively — no MCP server, the flavor selected by the URL host; the key
+rides `--client-secret` (`bws://` included), and `--context` is required
+(the request state is the content the question refers to):
 
 ```sh
 mcp --command "npx -y @jkudish/jev-mcp" --json jev ask "is the build green?" --context "$CI_LOG"
@@ -228,6 +232,8 @@ mcp --command "npx -y @jkudish/jev-mcp" --json jev verify --claim "tests pass" -
 mcp --command "npx -y @jkudish/jev-mcp" --json jev check   # flavor + support matrix
 mcp --command "jev-use serve" --json jev gate write_file --input '{"path":"x.txt"}'
 # gate checks one tool call; --input is inline JSON ("-" reads stdin), --state adds surrounding state
+mcp --url https://api.typesafe.ai/v1/systemone --client-secret "$KEY" --json jev ask "is the build green?" --context "$CI_LOG"
+# {"flavor":"typesafe","tool":"systemone","verdicts":[{"type":"noul","answer":0.99}]}
 ```
 (answers above are the live model's; they vary per call)
 
@@ -298,4 +304,7 @@ parseable. REPL commands: `help`, `tools`, `call NAME [JSON-OBJ] [--outfile FILE
 `jev verify --in-file claim=… evidence=…`, `exit`/`quit`. Each line runs under
 its own `--timeout` window. jev free text is the remaining tokens joined with
 single spaces (no quoting in the REPL); `--in-file` slots work exactly as
-one-shot, except `-` (stdin is the REPL's own input and is rejected).
+one-shot, except `-` (stdin is the REPL's own input and is rejected). A
+typesafe-host `--url` with `-i` is rejected pre-connect — "the REPL
+speaks MCP; the typesafe API target is one-shot only
+(jev ask/screen/verify/gate/check)".
