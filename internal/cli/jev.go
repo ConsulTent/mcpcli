@@ -166,9 +166,7 @@ contents are raw strings, never JSON-decoded.`,
 			if flags.Changed("threshold") {
 				q.Threshold, q.HasThreshold = threshold, true
 			}
-			return runWithConnection(cmd.Context(), FlagsFrom(cmd), cmd.ErrOrStderr(), func(ctx context.Context, session *mcp.ClientSession) error {
-				return runJevOp(ctx, session, cmd.OutOrStdout(), cmd.ErrOrStderr(), op, q, askSetFlags(cmd))
-			})
+			return runJevTargeted(cmd.Context(), FlagsFrom(cmd), cmd.OutOrStdout(), cmd.ErrOrStderr(), op, q, askSetFlags(cmd))
 		},
 	}
 	cmd.Flags().StringArrayVar(&opts, "opt", nil, "choice option label (repeatable, ordered; at least 2)")
@@ -232,9 +230,7 @@ never JSON-decoded.`,
 			if purposeV == "" {
 				purposeV = lastInFile(inVals, "purpose")
 			}
-			return runWithConnection(cmd.Context(), FlagsFrom(cmd), cmd.ErrOrStderr(), func(ctx context.Context, session *mcp.ClientSession) error {
-				return runJevOp(ctx, session, cmd.OutOrStdout(), cmd.ErrOrStderr(), jev.OpKindScreen, jev.Question{Text: text, Purpose: purposeV}, nil)
-			})
+			return runJevTargeted(cmd.Context(), FlagsFrom(cmd), cmd.OutOrStdout(), cmd.ErrOrStderr(), jev.OpKindScreen, jev.Question{Text: text, Purpose: purposeV}, nil)
 		},
 	}
 	cmd.Flags().StringVar(&purpose, "purpose", "", "what the text will be used for")
@@ -293,9 +289,7 @@ an error here.`,
 				}
 				q.Threshold, q.HasThreshold = threshold, true
 			}
-			return runWithConnection(cmd.Context(), FlagsFrom(cmd), cmd.ErrOrStderr(), func(ctx context.Context, session *mcp.ClientSession) error {
-				return runJevOp(ctx, session, cmd.OutOrStdout(), cmd.ErrOrStderr(), jev.OpKindVerify, q, nil)
-			})
+			return runJevTargeted(cmd.Context(), FlagsFrom(cmd), cmd.OutOrStdout(), cmd.ErrOrStderr(), jev.OpKindVerify, q, nil)
 		},
 	}
 	cmd.Flags().StringArrayVar(&claims, "claim", nil, "claim text (repeatable, at least one)")
@@ -335,9 +329,7 @@ the decision as advice in your own permission flow.`,
 			if err != nil {
 				return err
 			}
-			return runWithConnection(cmd.Context(), FlagsFrom(cmd), cmd.ErrOrStderr(), func(ctx context.Context, session *mcp.ClientSession) error {
-				return runJevOp(ctx, session, cmd.OutOrStdout(), cmd.ErrOrStderr(), jev.OpKindGate, jev.Question{Tool: name, Input: gateInput, State: state}, nil)
-			})
+			return runJevTargeted(cmd.Context(), FlagsFrom(cmd), cmd.OutOrStdout(), cmd.ErrOrStderr(), jev.OpKindGate, jev.Question{Tool: name, Input: gateInput, State: state}, nil)
 		},
 	}
 	cmd.Flags().StringVar(&input, "input", "", `tool arguments as inline JSON ("-" for stdin)`)
@@ -487,10 +479,10 @@ type checkResult struct {
 }
 
 // runJevOp runs one canonical op end to end inside an open session: detect
-// the flavor, map and build the call, warn about flags the mapping drops,
-// execute, and render. An isError result still prints the document first,
-// then fails with format.ErrToolError — the tools call semantics. Callers
-// own the connection and pass their output writers (the op* pattern).
+// the flavor, then delegate to runJevDetected. The REPL calls this per op
+// against its one session; the one-shot op commands route through
+// runJevTargeted instead. Callers own the connection and pass their output
+// writers (the op* pattern).
 func runJevOp(ctx context.Context, session *mcp.ClientSession, out, errOut io.Writer, op jev.OpKind, q jev.Question, setFlags map[string]bool) error {
 	adapter, toolNames, err := detectJev(ctx, session)
 	if err != nil {
@@ -505,6 +497,32 @@ func runJevOp(ctx context.Context, session *mcp.ClientSession, out, errOut io.Wr
 		}
 		return fmt.Errorf("no known Jev flavor detected (jev tools present: %s)", strings.Join(names, ", "))
 	}
+	return runJevDetected(ctx, adapter, toolNames, sessionInvoke(session), out, errOut, op, q, setFlags)
+}
+
+// invokeFunc is the seam between a jev op and its transport: an open MCP
+// session's CallTool on the MCP path, the native typesafe client's
+// SystemOne POST on the native path. Both hand back the tool result the
+// adapter's Parse consumes, so the mapping and rendering chain runs
+// unchanged over either wire.
+type invokeFunc func(ctx context.Context, tool string, args map[string]any) (*mcp.CallToolResult, error)
+
+// sessionInvoke adapts an open session to the invoker seam.
+func sessionInvoke(session *mcp.ClientSession) invokeFunc {
+	return func(ctx context.Context, tool string, args map[string]any) (*mcp.CallToolResult, error) {
+		return session.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
+	}
+}
+
+// runJevDetected is the post-detect body of runJevOp: map and build the
+// call, warn about flags the mapping drops, execute through the invoker,
+// and render. toolNames is the inventory the membership check runs against
+// — the server's jev tool list on the MCP path, the native flavor's
+// Vocabulary on the typesafe path (nil would fail every native op with the
+// membership error before any wire call). An isError result still prints
+// the document first, then fails with format.ErrToolError — the tools call
+// semantics.
+func runJevDetected(ctx context.Context, adapter jev.Adapter, toolNames []string, invoke invokeFunc, out, errOut io.Writer, op jev.OpKind, q jev.Question, setFlags map[string]bool) error {
 	for _, warning := range droppedFlagWarnings(adapter.Name(), op, setFlags) {
 		_, _ = fmt.Fprintln(errOut, warning)
 	}
@@ -519,7 +537,7 @@ func runJevOp(ctx context.Context, session *mcp.ClientSession, out, errOut io.Wr
 	if !slices.Contains(toolNames, tool) {
 		return fmt.Errorf("tool %s is not exposed by this server", tool)
 	}
-	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
+	res, err := invoke(ctx, tool, args)
 	if err != nil {
 		return fmt.Errorf("call tool %s: %w", tool, err)
 	}
@@ -577,7 +595,10 @@ func askSetFlags(cmd *cobra.Command) map[string]bool {
 	return set
 }
 
-// droppedByFlavorOp lists the ask flags each mapping cannot carry.
+// droppedByFlavorOp lists the ask flags each mapping cannot carry. The
+// typesafe rows drop the same three flags everywhere: the API has no
+// evidence, priorities or threshold slots, while --context IS the request
+// state (carried) and --opt/--levels feed the criteria (carried).
 var droppedByFlavorOp = map[string]map[jev.OpKind][]string{
 	"jkudish": {
 		jev.OpKindNoul:   {"--evidence", "--priorities"},
@@ -587,6 +608,11 @@ var droppedByFlavorOp = map[string]map[jev.OpKind][]string{
 		jev.OpKindNoul:   {"--evidence", "--priorities"},
 		jev.OpKindChoice: {"--evidence", "--priorities"},
 		jev.OpKindScore:  {"--evidence", "--priorities"},
+	},
+	"typesafe": {
+		jev.OpKindNoul:   {"--evidence", "--priorities", "--threshold"},
+		jev.OpKindChoice: {"--evidence", "--priorities", "--threshold"},
+		jev.OpKindScore:  {"--evidence", "--priorities", "--threshold"},
 	},
 }
 
@@ -599,6 +625,96 @@ func droppedFlagWarnings(flavor string, op jev.OpKind, set map[string]bool) []st
 		}
 	}
 	return warnings
+}
+
+// ---------------------------------------------------------------------------
+// The native typesafe target: the op commands route here when the --url
+// host is a typesafe one (the flavor is selected by URL, never by tool
+// inventory — jev.Typesafe never joins the flavors slice).
+// ---------------------------------------------------------------------------
+
+// runJevTargeted routes one op command to its target: a typesafe-host --url
+// goes to the native System One path, everything else rides
+// runWithConnection byte-unchanged. The exactly-one-of rule still validates
+// first — the native branch never opens a session, so without this check a
+// --command next to a typesafe --url would be silently ignored. The
+// predicate is the --url host only — a --command target is MCP by
+// definition.
+func runJevTargeted(ctx context.Context, f *GlobalFlags, out, errOut io.Writer, op jev.OpKind, q jev.Question, setFlags map[string]bool) error {
+	if f != nil {
+		if err := (&connection.Options{Command: f.Command, URL: f.URL}).Validate(); err != nil {
+			return err
+		}
+	}
+	if f != nil && f.URL != "" && jev.IsTypesafeTarget(f.URL) {
+		return runJevTypesafe(ctx, f, out, errOut, op, q, setFlags)
+	}
+	return runWithConnection(ctx, f, errOut, func(ctx context.Context, session *mcp.ClientSession) error {
+		return runJevOp(ctx, session, out, errOut, op, q, setFlags)
+	})
+}
+
+// runJevTypesafe runs one op against the native System One API: the shared
+// prologue, then the same detect-free op body through the client invoker —
+// toolNames is the adapter's Vocabulary so the membership check keeps its
+// meaning. The per-RunE --timeout window (the tus verb pattern) bounds
+// secret resolution and the POST: an http.Client has no default timeout, so
+// a hung API must fail at --timeout, never hang. The spinner decorates the
+// wire op the way runWithConnection decorates the connect (stderr only,
+// silent in --json); the label joins the check command's "… Jev on
+// <target>" family.
+func runJevTypesafe(ctx context.Context, f *GlobalFlags, out, errOut io.Writer, op jev.OpKind, q jev.Question, setFlags map[string]bool) error {
+	ctx, cancel := context.WithTimeout(ctx, f.Timeout)
+	defer cancel()
+	invoke, err := typesafePrologue(ctx, f, errOut)
+	if err != nil {
+		return err
+	}
+	return ui.RunWithSpinner(ctx, "asking Jev on "+f.URL, func(ctx context.Context) error {
+		return runJevDetected(ctx, jev.Typesafe, jev.Typesafe.Vocabulary(), invoke, out, errOut, op, q, setFlags)
+	})
+}
+
+// jevAuthGate validates --auth for the native typesafe path — shared by the
+// op path and check's native branch. The header rides the resolved secret,
+// not the --auth mode, so none and bearer are the only meaningful modes;
+// anything else is refused before any network I/O (an --auth oauth run
+// against a typesafe target must never fire discovery at the judgment API).
+func jevAuthGate(f *GlobalFlags) error {
+	if f.Auth != "none" && f.Auth != "bearer" {
+		return fmt.Errorf("the typesafe API target takes a static bearer key (--client-secret); --auth %s is not supported here", f.Auth)
+	}
+	return nil
+}
+
+// typesafePrologue is the native prologue both entry points share (the op
+// path and check's native branch): the --auth gate, secret resolution
+// (bws:// --client-secret and MCPCLI_CLIENT_SECRET), the bearer contract
+// restated verbatim where bearer.Build no longer runs, endpoint resolution
+// (TYPESAFE_BASE_URL wins, SDK parity; else the --url), and the client
+// build. The caller owns the --timeout window: runJevTypesafe carves one
+// around prologue + POST, check's native branch a prologue-only window —
+// expandSecretRefs does live network I/O, so neither may run unbounded.
+func typesafePrologue(ctx context.Context, f *GlobalFlags, errOut io.Writer) (invokeFunc, error) {
+	if err := jevAuthGate(f); err != nil {
+		return nil, err
+	}
+	if _, err := expandSecretRefs(ctx, f, errOut); err != nil {
+		return nil, err
+	}
+	if f.Auth == "bearer" && auth.ResolveCredentials(f.ClientID, f.ClientSecret).ClientSecret == "" {
+		return nil, errors.New("bearer auth requires a token: pass --client-secret or set MCPCLI_CLIENT_SECRET")
+	}
+	endpoint := jev.TypesafeEndpoint(f.URL)
+	if base := os.Getenv("TYPESAFE_BASE_URL"); base != "" {
+		endpoint = strings.TrimRight(base, "/") + "/v1/systemone"
+	}
+	client := jev.NewTypesafeClient(endpoint, f.ClientSecret, f.Insecure)
+	// The native API has one fixed endpoint, not named tools: the tool
+	// parameter is dropped here so the seam stays uniform across wires.
+	return func(ctx context.Context, _ string, args map[string]any) (*mcp.CallToolResult, error) {
+		return client.SystemOne(ctx, args)
+	}, nil
 }
 
 // parseGateInput decodes gate --input: inline JSON, or stdin via "-".
@@ -704,11 +820,15 @@ func sanitizeNote(note string) string {
 	return strings.TrimRight(b.String(), " ")
 }
 
-// runJevCheck performs the whole check: open one session (honoring --auth,
+// runJevCheck performs the whole check: route a typesafe-host --url to the
+// native branch before any MCP work, else open one session (honoring --auth,
 // as compat's probes do), detect the flavor, build the report, and with
 // probe run the battery. Each probe owns its own --timeout window carved
 // from ctx; the connect/list phase shares one window.
 func runJevCheck(ctx context.Context, f *GlobalFlags, probe, skipOnAuth bool, cmd *cobra.Command) (checkResult, error) {
+	if f.URL != "" && jev.IsTypesafeTarget(f.URL) {
+		return runJevCheckTypesafe(ctx, f, probe, skipOnAuth, cmd)
+	}
 	res := checkResult{Ops: []opRowJSON{}}
 
 	// The connect phase gets one --timeout window, like runWithConnection.
@@ -820,7 +940,7 @@ func runJevCheck(ctx context.Context, f *GlobalFlags, probe, skipOnAuth bool, cm
 			rows = append(rows, probeRowJSON{Tool: p.Tool, Status: probeSkipped, Detail: "not listed by this server"})
 			summary.Skipped++
 		default:
-			row, abort, authAbort := runJevProbe(ctx, session, f, adapter, p, skipOnAuth)
+			row, abort, authAbort := runJevProbe(ctx, sessionInvoke(session), f, adapter, p, skipOnAuth)
 			rows = append(rows, row)
 			countRow(&summary, row)
 			if abort {
@@ -851,6 +971,83 @@ func runJevCheck(ctx context.Context, f *GlobalFlags, probe, skipOnAuth bool, cm
 	return res, nil
 }
 
+// runJevCheckTypesafe is jev check's native branch, routed before the MCP
+// prologue: no session is opened (provider.Build and connection.Open are
+// skipped together — an --auth oauth run against a typesafe URL must never
+// fire discovery/OAuth at the judgment API), so the report comes from the
+// adapter's Supports matrix with the schema-drift notes skipped (there is
+// no inventory to compare) and the battery runs the flavor's probes without
+// the inventory arms (no unmatched-tool rows, no membership skips — the
+// Vocabulary pin already carries the one probe). The prologue-only
+// --timeout window is the cctx twin of the MCP branch's connect window;
+// each probe still carves its own window from the command ctx, never from
+// this one. No tracer on this branch (the tus family posture: no MCP round
+// trips to time). A prologue failure returns before Flavor is set, so the
+// caller treats it like a connect failure — error only, no document.
+func runJevCheckTypesafe(ctx context.Context, f *GlobalFlags, probe, skipOnAuth bool, cmd *cobra.Command) (checkResult, error) {
+	res := checkResult{Ops: []opRowJSON{}}
+
+	cctx, cancel := context.WithTimeout(ctx, f.Timeout)
+	defer cancel()
+	invoke, err := typesafePrologue(cctx, f, cmd.ErrOrStderr())
+	if err != nil {
+		return res, err
+	}
+
+	adapter := jev.Typesafe
+	res.Flavor = adapter.Name()
+	for _, op := range []jev.OpKind{jev.OpKindNoul, jev.OpKindChoice, jev.OpKindScore, jev.OpKindVerify, jev.OpKindScreen, jev.OpKindGate} {
+		row := opRowJSON{Op: op.String()}
+		sup := adapter.Supports(op)
+		if sup.Supported {
+			row.OK = true
+			row.Via = sup.Via
+		} else {
+			row.Note = sanitizeNote(sup.Note)
+		}
+		res.Ops = append(res.Ops, row)
+	}
+
+	if !probe {
+		return res, nil
+	}
+
+	rows := make([]probeRowJSON, 0, len(adapter.Probes()))
+	summary := checkSummary{}
+	aborted, abortDetail := false, ""
+	for _, p := range adapter.Probes() {
+		switch {
+		case aborted:
+			rows = append(rows, probeRowJSON{Tool: p.Tool, Status: probeSkipped, Detail: "not run: battery aborted on " + abortDetail})
+			summary.Skipped++
+		case p.SkipReason != "":
+			rows = append(rows, probeRowJSON{Tool: p.Tool, Status: probeSkipped, Detail: p.SkipReason})
+			summary.Skipped++
+		default:
+			row, abort, authAbort := runJevProbe(ctx, invoke, f, adapter, p, skipOnAuth)
+			rows = append(rows, row)
+			countRow(&summary, row)
+			if abort {
+				aborted = true
+				if authAbort {
+					abortDetail = "auth-class error"
+					if skipOnAuth {
+						_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "warning: provider key rejected (auth/billing) — probes skipped")
+					}
+				} else {
+					abortDetail = "error"
+				}
+			}
+		}
+	}
+	res.Probes = rows
+	res.Summary = &summary
+	if summary.Errors > 0 {
+		res.errAfterReport = fmt.Sprintf("jev check: %d of %d probes failed; see the report", summary.Errors, len(rows))
+	}
+	return res, nil
+}
+
 // countRow folds one row into the summary. The five counts must always sum
 // to the number of rows — the invariant tests and the CI lane's jq assert.
 func countRow(s *checkSummary, row probeRowJSON) {
@@ -869,14 +1066,16 @@ func countRow(s *checkSummary, row probeRowJSON) {
 }
 
 // runJevProbe executes one battery probe under its own --timeout window and
-// returns its row plus whether the battery aborts. An auth-class error is
+// returns its row plus whether the battery aborts. The probe rides the
+// invoker seam — an MCP CallTool or the native client's POST — with the
+// window carved from the command ctx either way. An auth-class error is
 // auth_skipped in skip mode (data, exit 0 downstream) and a plain error in
 // fail mode; every other error aborts with exit 1 either way.
-func runJevProbe(ctx context.Context, session *mcp.ClientSession, f *GlobalFlags, adapter jev.Adapter, p jev.Probe, skipOnAuth bool) (row probeRowJSON, abort, authAbort bool) {
+func runJevProbe(ctx context.Context, invoke invokeFunc, f *GlobalFlags, adapter jev.Adapter, p jev.Probe, skipOnAuth bool) (row probeRowJSON, abort, authAbort bool) {
 	row = probeRowJSON{Tool: p.Tool}
 	pctx, cancel := context.WithTimeout(ctx, f.Timeout)
 	defer cancel()
-	res, err := session.CallTool(pctx, &mcp.CallToolParams{Name: p.Tool, Arguments: p.Args})
+	res, err := invoke(pctx, p.Tool, p.Args)
 	authStatus := func(detail string) (probeRowJSON, bool, bool) {
 		if skipOnAuth {
 			return probeRowJSON{Tool: p.Tool, Status: probeAuthSkip, Detail: "auth-class (heuristic): " + detail}, true, true

@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"slices"
 	"strconv"
@@ -934,4 +937,438 @@ func TestJevNoFlavorJoinSanitized(t *testing.T) {
 	}
 	assertNoESC(t, "no-flavor error", err.Error())
 	assertNoESC(t, "ask stderr", stderr)
+}
+
+// ---------------------------------------------------------------------------
+// The native typesafe target: fixture server + E2E pins. Every credential
+// here is an obviously-synthetic per-test dummy (typesafeDummyKey); the
+// fixture rides TYPESAFE_BASE_URL so no test ever dials the real API — the
+// --url only names the host the routing predicate keys on.
+// ---------------------------------------------------------------------------
+
+// typesafeTargetURL is the pin every native E2E passes as --url: the real
+// production endpoint shape. Only its host routes; the wire dials
+// TYPESAFE_BASE_URL.
+const typesafeTargetURL = "https://api.typesafe.ai/v1/systemone"
+
+// typesafeCannedAnswers mirrors T1's pinned OpenAPI answer shapes
+// (internal/jev/typesafe_test.go): the fixture answers each question id with
+// its primitive's canned document.
+var typesafeCannedAnswers = map[string]string{
+	"noul":   `{"type":"noul","noul":0.93}`,
+	"choice": `{"type":"choice","choice":"refund","confidence":0.81,"probabilities":{"refund":0.81,"rebooking":0.14,"information":0.05}}`,
+	"score":  `{"type":"score","score":1.7,"confidence":0.7,"legend":{"0":"calm","1":"concerned","2":"angry"},"probabilities":{"0":0.1,"1":0.6,"2":0.3}}`,
+}
+
+// typesafeDummyKey assembles the per-test synthetic bearer key from inert
+// fragments — never a usable-looking literal (the internal/jev dummyKey
+// posture).
+func typesafeDummyKey(t *testing.T) string {
+	return "dummy-typesafe-key-" + t.Name()
+}
+
+// addTypesafeFixture serves the native System One API over plain-http
+// loopback httptest, answering each POST with the canned answer for every
+// question id the request carried. The variant selects the rejection
+// posture: "" answers 200, "auth" always rejects with the 401
+// invalid-api-key body, "redirect" always answers a bare 301 with a
+// Location. The hit count records the requests served — the pre-wire pins
+// assert it stays zero.
+func addTypesafeFixture(t *testing.T, variant string, hits *int) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Questions map[string]json.RawMessage `json:"questions"`
+		}
+		var ids []string
+		if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
+			for id := range req.Questions {
+				ids = append(ids, id)
+			}
+		}
+		slices.Sort(ids)
+		if hits != nil {
+			*hits++
+		}
+		switch variant {
+		case "auth":
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"detail":"invalid api key"}`))
+			return
+		case "redirect":
+			http.Redirect(w, r, "/elsewhere", http.StatusMovedPermanently)
+			return
+		}
+		answers := map[string]json.RawMessage{}
+		for _, id := range ids {
+			if doc, ok := typesafeCannedAnswers[id]; ok {
+				answers[id] = json.RawMessage(doc)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		b, _ := json.Marshal(map[string]any{"model": "systemone-fixture", "answers": answers})
+		_, _ = w.Write(b)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// runTypesafeNative runs the root command against the native typesafe
+// target: the --url names the real API host (the routing pin) while the
+// fixture rides TYPESAFE_BASE_URL, and --insecure allows the loopback plain
+// http the fixture serves. Args are appended after the shared prefix.
+func runTypesafeNative(t *testing.T, srvURL string, args ...string) (stdout, stderr, decoration string, err error) {
+	t.Helper()
+	t.Setenv("TYPESAFE_BASE_URL", srvURL)
+	t.Setenv("MCPCLI_CLIENT_SECRET", typesafeDummyKey(t))
+	return runRoot(t, slices.Concat([]string{"--url", typesafeTargetURL, "--insecure"}, args)...)
+}
+
+// TestJevTypesafeDroppedFlagsTable pins the plan's dropped-flag entries:
+// every SystemOne mapping drops the same three flags (the API carries no
+// evidence/priorities/threshold slots; context IS the state).
+func TestJevTypesafeDroppedFlagsTable(t *testing.T) {
+	want := []string{"--evidence", "--priorities", "--threshold"}
+	for _, op := range []jev.OpKind{jev.OpKindNoul, jev.OpKindChoice, jev.OpKindScore} {
+		got := droppedByFlavorOp["typesafe"][op]
+		if !slices.Equal(got, want) {
+			t.Fatalf("droppedByFlavorOp[typesafe][%v] = %v, want %v", op, got, want)
+		}
+	}
+}
+
+// TestJevTypesafeAskE2E pins the native ask path: the canonical document
+// regardless of target (the merge the feature exists for), the OpenAPI
+// canned shapes parsed into verdicts, the noul canon (no confidence), and
+// the state requirement failing at Build.
+func TestJevTypesafeAskE2E(t *testing.T) {
+	t.Run("noul json", func(t *testing.T) {
+		srv := addTypesafeFixture(t, "", nil)
+		stdout, _, _, err := runTypesafeNative(t, srv.URL, "--json", "jev", "ask", "2+2=4?", "--context", "math class")
+		if err != nil {
+			t.Fatalf("ask: %v", err)
+		}
+		doc := decodeJevAsk(t, stdout)
+		if doc.Flavor != "typesafe" || doc.Tool != "systemone" {
+			t.Fatalf("doc = %+v, want flavor typesafe tool systemone", doc)
+		}
+		if len(doc.Verdicts) != 1 || doc.Verdicts[0].Type != jev.OpKindNoul || doc.Verdicts[0].Answer != 0.93 {
+			t.Fatalf("verdicts = %+v, want one noul with answer 0.93", doc.Verdicts)
+		}
+		if doc.Verdicts[0].Confidence != nil {
+			t.Fatalf("confidence = %v, want nil (the noul canon)", *doc.Verdicts[0].Confidence)
+		}
+		if doc.Escalated || doc.Error != "" {
+			t.Fatalf("doc = %+v, want a clean document", doc)
+		}
+	})
+	t.Run("choice json", func(t *testing.T) {
+		srv := addTypesafeFixture(t, "", nil)
+		stdout, _, _, err := runTypesafeNative(t, srv.URL, "--json", "jev", "ask", "refund or rebook?", "--context", "support ticket", "--opt", "refund", "--opt", "rebooking")
+		if err != nil {
+			t.Fatalf("ask: %v", err)
+		}
+		doc := decodeJevAsk(t, stdout)
+		if len(doc.Verdicts) != 1 || doc.Verdicts[0].Type != jev.OpKindChoice || doc.Verdicts[0].Answer != "refund" {
+			t.Fatalf("verdicts = %+v, want the canned choice answer refund", doc.Verdicts)
+		}
+		if doc.Verdicts[0].Confidence == nil || *doc.Verdicts[0].Confidence != 0.81 {
+			t.Fatalf("verdict = %+v, want confidence 0.81", doc.Verdicts[0])
+		}
+		if doc.Verdicts[0].Probabilities["rebooking"] != 0.14 {
+			t.Fatalf("probabilities = %v, want the canned distribution", doc.Verdicts[0].Probabilities)
+		}
+	})
+	t.Run("score json", func(t *testing.T) {
+		srv := addTypesafeFixture(t, "", nil)
+		stdout, _, _, err := runTypesafeNative(t, srv.URL, "--json", "jev", "ask", "how angry?", "--context", "support ticket", "--levels", "calm,concerned,angry")
+		if err != nil {
+			t.Fatalf("ask: %v", err)
+		}
+		doc := decodeJevAsk(t, stdout)
+		if len(doc.Verdicts) != 1 || doc.Verdicts[0].Type != jev.OpKindScore || doc.Verdicts[0].Answer != 1.7 {
+			t.Fatalf("verdicts = %+v, want the canned fractional score 1.7", doc.Verdicts)
+		}
+		v := doc.Verdicts[0]
+		if v.Legend["2"] != "angry" || v.Probabilities["1"] != 0.6 {
+			t.Fatalf("legend/probabilities = %v/%v, want the canned shapes", v.Legend, v.Probabilities)
+		}
+	})
+	t.Run("human names the verdict", func(t *testing.T) {
+		srv := addTypesafeFixture(t, "", nil)
+		stdout, _, _, err := runTypesafeNative(t, srv.URL, "jev", "ask", "2+2=4?", "--context", "math class")
+		if err != nil {
+			t.Fatalf("ask: %v", err)
+		}
+		if !strings.Contains(stdout, "noul 0.93") {
+			t.Fatalf("stdout = %q, want the noul verdict line", stdout)
+		}
+	})
+	t.Run("plain is byte-ascii", func(t *testing.T) {
+		srv := addTypesafeFixture(t, "", nil)
+		stdout, stderr, dec, err := runTypesafeNative(t, srv.URL, "--plain", "jev", "ask", "2+2=4?", "--context", "math class")
+		if err != nil {
+			t.Fatalf("ask: %v", err)
+		}
+		assertASCII(t, "stdout", stdout)
+		assertASCII(t, "stderr", stderr)
+		assertASCII(t, "decoration", dec)
+	})
+	t.Run("a missing context fails at build", func(t *testing.T) {
+		srv := addTypesafeFixture(t, "", nil)
+		_, _, _, err := runTypesafeNative(t, srv.URL, "jev", "ask", "2+2=4?")
+		want := "the typesafe flavor requires --context"
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("err = %v, want it to contain %q", err, want)
+		}
+	})
+}
+
+// TestJevTypesafeUnsupported pins the honest refusal: the compositions
+// TypeSafe never defined fail with the flavor-named note and no document.
+func TestJevTypesafeUnsupported(t *testing.T) {
+	srv := addTypesafeFixture(t, "", nil)
+	for _, tt := range []struct {
+		args []string
+		op   string
+	}{
+		{[]string{"jev", "verify", "--claim", "c", "--evidence", "e"}, "verify"},
+		{[]string{"jev", "screen", "hello there"}, "screen"},
+		{[]string{"jev", "gate", "write_file", "--input", "{}"}, "gate"},
+	} {
+		stdout, _, _, err := runTypesafeNative(t, srv.URL, tt.args...)
+		want := fmt.Sprintf("unsupported op %q on the typesafe flavor", tt.op)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%s: err = %v, want it to contain %q", tt.op, err, want)
+		}
+		if stdout != "" {
+			t.Fatalf("%s: stdout = %q, want no document", tt.op, stdout)
+		}
+	}
+}
+
+// TestJevTypesafeCheckProbe pins the native battery: the full six-op matrix
+// (the three primitives ok via systemone, the compositions named absent),
+// exactly one systemone probe row ok, and the summary invariant with
+// exactly 1 ok.
+func TestJevTypesafeCheckProbe(t *testing.T) {
+	t.Run("json doc", func(t *testing.T) {
+		srv := addTypesafeFixture(t, "", nil)
+		stdout, _, _, err := runTypesafeNative(t, srv.URL, "--json", "jev", "check", "--probe")
+		if err != nil {
+			t.Fatalf("check --probe: %v", err)
+		}
+		doc := decodeJevCheck(t, stdout)
+		if doc.Flavor != "typesafe" {
+			t.Fatalf("flavor = %q, want typesafe", doc.Flavor)
+		}
+		if doc.Matched != nil || doc.Unmatched != nil {
+			t.Fatalf("matched = %v unmatched = %v, want both absent (no inventory)", doc.Matched, doc.Unmatched)
+		}
+		if len(doc.Ops) != 6 {
+			t.Fatalf("ops = %d rows, want 6", len(doc.Ops))
+		}
+		via := map[string]bool{"noul": false, "choice": false, "score": false}
+		for _, row := range doc.Ops {
+			if _, ok := via[row.Op]; ok {
+				if !row.OK || row.Via != "systemone" {
+					t.Fatalf("op %s = %+v, want ok via systemone", row.Op, row)
+				}
+				via[row.Op] = true
+			} else if row.OK {
+				t.Fatalf("op %s ok, want the honest note", row.Op)
+			}
+		}
+		for op, seen := range via {
+			if !seen {
+				t.Fatalf("op %s missing from the matrix", op)
+			}
+		}
+		if len(doc.Probes) != 1 || doc.Probes[0].Tool != "systemone" || doc.Probes[0].Status != "ok" {
+			t.Fatalf("probes = %+v, want one systemone row ok", doc.Probes)
+		}
+		s := doc.Summary
+		if s == nil || s.OK != 1 || s.Escalate != 0 || s.Skipped != 0 || s.AuthSkipped != 0 || s.Errors != 0 {
+			t.Fatalf("summary = %+v, want exactly 1 ok", s)
+		}
+		assertCountsInvariant(t, doc)
+	})
+	t.Run("plain is byte-ascii", func(t *testing.T) {
+		srv := addTypesafeFixture(t, "", nil)
+		stdout, stderr, dec, err := runTypesafeNative(t, srv.URL, "--plain", "jev", "check", "--probe")
+		if err != nil {
+			t.Fatalf("check --probe: %v", err)
+		}
+		assertASCII(t, "stdout", stdout)
+		assertASCII(t, "stderr", stderr)
+		assertASCII(t, "decoration", dec)
+		if !strings.Contains(stdout, "systemone") {
+			t.Fatalf("stdout = %q, want the matrix to name systemone", stdout)
+		}
+	})
+}
+
+// TestJevTypesafeAuthReject pins the rejected-key posture: ask fails with
+// the API's 401 echo — the document first (json) or the stderr line (human)
+// — then exit 1; the check battery turns the same rejection into
+// auth_skipped in skip mode (exit 0) and an error in default fail mode.
+func TestJevTypesafeAuthReject(t *testing.T) {
+	t.Run("ask json is doc-then-exit-1", func(t *testing.T) {
+		srv := addTypesafeFixture(t, "auth", nil)
+		stdout, _, _, err := runTypesafeNative(t, srv.URL, "--json", "jev", "ask", "2+2=4?", "--context", "math class")
+		if !errors.Is(err, format.ErrToolError) {
+			t.Fatalf("err = %v, want format.ErrToolError after the document", err)
+		}
+		doc := decodeJevAsk(t, stdout)
+		if doc.Tool != "systemone" || !strings.Contains(doc.Error, "401 Unauthorized: invalid api key") {
+			t.Fatalf("doc = %+v, want the 401 echo carried in the document", doc)
+		}
+	})
+	t.Run("ask human names the rejection on stderr", func(t *testing.T) {
+		srv := addTypesafeFixture(t, "auth", nil)
+		stdout, stderr, _, err := runTypesafeNative(t, srv.URL, "jev", "ask", "2+2=4?", "--context", "math class")
+		if !errors.Is(err, format.ErrToolError) {
+			t.Fatalf("err = %v, want format.ErrToolError", err)
+		}
+		if stdout != "" {
+			t.Fatalf("stdout = %q, want no document in human mode", stdout)
+		}
+		if !strings.Contains(stderr, "401 Unauthorized: invalid api key") {
+			t.Fatalf("stderr = %q, want the 401 echo", stderr)
+		}
+	})
+	t.Run("check probe skip exits zero", func(t *testing.T) {
+		srv := addTypesafeFixture(t, "auth", nil)
+		stdout, stderr, _, err := runTypesafeNative(t, srv.URL, "--json", "jev", "check", "--probe", "--probe-on-auth-error", "skip")
+		if err != nil {
+			t.Fatalf("skip mode err = %v, want nil (a dead key must not fail the run)", err)
+		}
+		doc := decodeJevCheck(t, stdout)
+		if doc.Summary == nil || doc.Summary.AuthSkipped != 1 || doc.Summary.Errors != 0 {
+			t.Fatalf("summary = %+v, want one auth_skipped, no errors", doc.Summary)
+		}
+		assertCountsInvariant(t, doc)
+		if len(doc.Probes) == 1 && !strings.Contains(doc.Probes[0].Detail, "auth-class (heuristic)") {
+			t.Fatalf("probe = %+v, want the heuristic detail", doc.Probes[0])
+		}
+		if !strings.Contains(stderr, "warning: provider key rejected") {
+			t.Fatalf("stderr = %q, want the skip warning", stderr)
+		}
+	})
+	t.Run("check probe default fails", func(t *testing.T) {
+		srv := addTypesafeFixture(t, "auth", nil)
+		stdout, _, _, err := runTypesafeNative(t, srv.URL, "--json", "jev", "check", "--probe")
+		if err == nil {
+			t.Fatal("fail mode err = nil, want the battery failure")
+		}
+		doc := decodeJevCheck(t, stdout) // doc-before-exit
+		if doc.Summary == nil || doc.Summary.Errors != 1 {
+			t.Fatalf("summary = %+v, want one error", doc.Summary)
+		}
+		assertCountsInvariant(t, doc)
+		if !strings.Contains(err.Error(), "1 of 1 probes failed") {
+			t.Fatalf("err = %v, want the low-cardinality summary", err)
+		}
+	})
+}
+
+// TestJevTypesafeRedirect pins the never-follow rule at the CLI surface: the
+// fixture's 301 surfaces as its bare status in the isError text and the
+// command exits 1.
+func TestJevTypesafeRedirect(t *testing.T) {
+	srv := addTypesafeFixture(t, "redirect", nil)
+	stdout, _, _, err := runTypesafeNative(t, srv.URL, "--json", "jev", "ask", "2+2=4?", "--context", "math class")
+	if !errors.Is(err, format.ErrToolError) {
+		t.Fatalf("err = %v, want format.ErrToolError", err)
+	}
+	doc := decodeJevAsk(t, stdout)
+	if !strings.Contains(doc.Error, "301 Moved Permanently") {
+		t.Fatalf("doc = %+v, want the refused 301 as the error text", doc)
+	}
+}
+
+// TestJevTypesafeAuthModeGate pins the plan's exact gate message: the native
+// target takes only none/bearer, and the refusal names the mode — before any
+// network I/O.
+func TestJevTypesafeAuthModeGate(t *testing.T) {
+	for _, mode := range []string{"oauth", "basic", "client-credentials"} {
+		t.Run(mode, func(t *testing.T) {
+			// No fixture, no env secret: the gate must refuse pre-network.
+			_, _, _, err := runRoot(t, "--url", typesafeTargetURL, "--auth", mode, "jev", "ask", "2+2=4?", "--context", "math class")
+			want := fmt.Sprintf("the typesafe API target takes a static bearer key (--client-secret); --auth %s is not supported here", mode)
+			if err == nil || err.Error() != want {
+				t.Fatalf("err = %v, want %q", err, want)
+			}
+		})
+	}
+}
+
+// TestJevTypesafeBearerEmptySecret pins the bearer contract: an explicit
+// --auth bearer with an empty resolved secret is rejected pre-wire with
+// bearer.Build's message — the native prologue restates it where Build no
+// longer runs.
+func TestJevTypesafeBearerEmptySecret(t *testing.T) {
+	hits := 0
+	addTypesafeFixture(t, "", &hits)
+	_, _, _, err := runRoot(t, "--url", typesafeTargetURL, "--auth", "bearer", "jev", "ask", "2+2=4?", "--context", "math class")
+	want := "bearer auth requires a token: pass --client-secret or set MCPCLI_CLIENT_SECRET"
+	if err == nil || err.Error() != want {
+		t.Fatalf("err = %v, want %q", err, want)
+	}
+	if hits != 0 {
+		t.Fatalf("hits = %d, want 0 (the bearer contract rejects pre-wire)", hits)
+	}
+}
+
+// TestJevTypesafePlainHTTPGate pins the unconditional wire gate: plain http
+// on the real (non-loopback) host refuses pre-Do even with no secret in
+// play — the root hook passes it (auth none, no credentials), and the
+// native client's gate names the judgment state as the sensitive material.
+func TestJevTypesafePlainHTTPGate(t *testing.T) {
+	_, _, _, err := runRoot(t, "--url", "http://api.typesafe.ai/v1/systemone", "jev", "ask", "2+2=4?", "--context", "math class")
+	// The client's gate message rides the invoker seam's uniform "call tool
+	// <tool>:" prefix (the MCP path's transport-error shape).
+	want := "call tool systemone: the request to http://api.typesafe.ai/v1/systemone is plain http; the judgment state (and the bearer key, when one is resolved) travels unencrypted — use https, or --insecure with a localhost/127.0.0.1 endpoint"
+	if err == nil || err.Error() != want {
+		t.Fatalf("err = %v, want %q", err, want)
+	}
+}
+
+// TestJevTypesafeDroppedFlagWarning pins the never-silent rule on the native
+// path: the flags the SystemOne mapping cannot carry warn in the exact house
+// text, and the document still prints.
+func TestJevTypesafeDroppedFlagWarning(t *testing.T) {
+	srv := addTypesafeFixture(t, "", nil)
+	stdout, stderr, _, err := runTypesafeNative(t, srv.URL, "--json", "jev", "ask", "ship or hold?", "--context", "release checklist",
+		"--evidence", "the checklist", "--priorities", "be safe", "--threshold", "0.9")
+	if err != nil {
+		t.Fatalf("ask: %v", err)
+	}
+	for _, flag := range []string{"--evidence", "--priorities", "--threshold"} {
+		want := fmt.Sprintf("warning: %s is not carried by the typesafe noul mapping; ignoring", flag)
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("stderr = %q, want %q", stderr, want)
+		}
+	}
+	decodeJevAsk(t, stdout) // must still be one valid document
+}
+
+// TestJevTypesafeBothTargetsRejected pins the exactly-one-of rule on the
+// native arm: --command next to a typesafe-host --url fails with
+// connection's exact mutual-exclusion message before anything POSTs (plan
+// D1: "The exactly-one-of rule still validates first"). The native branch
+// never opens a session, so without the pre-branch validation --command
+// would be silently ignored.
+func TestJevTypesafeBothTargetsRejected(t *testing.T) {
+	hits := 0
+	srv := addTypesafeFixture(t, "", &hits)
+	t.Setenv("TYPESAFE_BASE_URL", srv.URL) // hermetic: a pre-fix POST lands on the fixture, never the real API
+	_, _, _, err := runRoot(t, "--command", "some-server", "--url", typesafeTargetURL, "--json", "jev", "ask", "2+2=4?", "--context", "math class")
+	want := "--command and --url are mutually exclusive"
+	if err == nil || err.Error() != want {
+		t.Fatalf("err = %v, want %q", err, want)
+	}
+	if hits != 0 {
+		t.Fatalf("hits = %d, want 0 (the mutual-exclusion refusal must precede any POST)", hits)
+	}
 }
