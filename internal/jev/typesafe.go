@@ -68,10 +68,13 @@ func IsTypesafeTarget(rawURL string) bool {
 
 // TypesafeEndpoint resolves the wire endpoint from a base URL: an empty
 // path or a bare "/" gets /v1/systemone; any other path is kept as-is (a
-// gateway may live elsewhere). A query or fragment on the input is dropped:
-// SystemOne is a fixed POST path and a query would only confuse it. An
-// unparseable input is kept raw — the request-time URL parse fails loudly
-// (the tus NewClient normalization posture).
+// gateway may live elsewhere). A query, fragment, or userinfo on the input
+// is dropped: SystemOne is a fixed POST path, a query would only confuse
+// it, and dropping userinfo never echoes embedded credentials — a named
+// refusal like bws NormalizeURL's would only matter if the input were
+// attacker-influenced, and this input is operator-set (--url or
+// TYPESAFE_BASE_URL). An unparseable input is kept raw — the request-time
+// URL parse fails loudly (the tus NewClient normalization posture).
 func TypesafeEndpoint(rawURL string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil {
