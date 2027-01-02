@@ -177,7 +177,7 @@ jobs:
     runs-on: ubuntu-latest
     container:
       # Digest-pinned — same rationale and refresh procedure as the e2e job above.
-      image: "ghcr.io/homebrew/brew@sha256:ba28253b11236a2ac397606a579dbe0eb9bb391259dc8d926cc1beacf3b02832"
+      image: "ghcr.io/homebrew/brew@sha256:aff29008682a822908ca0b5626d5d5cfd814d4e38ef14ddc655b5984e363a9c5"
       options: --privileged
     env:
       GITHUB_PERSONAL_ACCESS_TOKEN: ${{ github.token }}
