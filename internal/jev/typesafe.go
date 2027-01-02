@@ -330,7 +330,7 @@ func (c *TypesafeClient) SystemOne(ctx context.Context, args map[string]any) (*m
 	if err != nil {
 		return nil, fmt.Errorf("the endpoint %s does not parse: %w", boundedEcho(c.endpoint), err)
 	}
-	if u.Scheme != "https" && !(auth.IsLoopbackHost(u.Host) && c.insecure) {
+	if u.Scheme != "https" && (!auth.IsLoopbackHost(u.Host) || !c.insecure) {
 		return nil, fmt.Errorf("the request to %s is plain http; the judgment state (and the bearer key, when one is resolved) travels unencrypted — use https, or --insecure with a localhost/127.0.0.1 endpoint", boundedEcho(c.endpoint))
 	}
 	body, err := json.Marshal(args)
